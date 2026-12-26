@@ -325,6 +325,38 @@ impl Printer<'_> {
         self.print_low(line, side, bits, min, false);
     }
 
+    /// [`Printer::exact_x86_effect`] where it stands. A 32-bit operation sets
+    /// the whole 64-bit register, but its expression has the type `uint32_t`:
+    /// as an operand of an operator (`folded` is the precedence the reader
+    /// needs) it is converted, or C would compute the reader in 32 bits.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exact_x86_folded(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        effect: &Effect,
+        reads: &[crate::decompile::hir::VarId],
+        args: &[ValueId],
+        (bind, result): (ValueId, &str),
+        folded: Option<u8>,
+    ) -> bool {
+        let narrow = matches!(
+            effect,
+            Effect::X86Divide { bits: 32, .. } | Effect::X86WideMultiply { bits: 32, .. }
+        );
+        let start = line.text.len();
+        // Under a cast to `uint32_t` the reader takes the low half as it is.
+        let cut = line.text.ends_with("(uint32_t)");
+        if narrow && !cut && self.bits(bind) == 64 && folded.is_some_and(|min| min >= SHIFT) {
+            line.text.push_str("(uint64_t)");
+        }
+        let printed = self.exact_x86_effect(line, id, effect, reads, args, result);
+        if !printed {
+            line.text.truncate(start);
+        }
+        printed
+    }
+
     /// An x86 division or multiplication with one result printed as the C
     /// operator that computes it exactly (see the module documentation).
     /// `false`, with nothing printed, when the operation has no such form;

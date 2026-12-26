@@ -4796,17 +4796,16 @@ impl Printer<'_> {
         // names its results instead of selecting them from the call.
         let names: Vec<String> = results.iter().map(|&(bind, _)| written(bind)).collect();
         if let [result] = names.as_slice()
-            && (self.exact_x86_effect(line, id, effect, reads, args, result)
-                || (self.exact_division
-                    && self.exact_arm_division(
-                        line,
-                        id,
-                        effect,
-                        reads,
-                        args,
-                        results[0].0,
-                        folded,
-                    )))
+            && (self.exact_x86_folded(
+                line,
+                id,
+                effect,
+                reads,
+                args,
+                (results[0].0, result),
+                folded,
+            ) || (self.exact_division
+                && self.exact_arm_division(line, id, effect, reads, args, results[0].0, folded)))
         {
             return;
         }

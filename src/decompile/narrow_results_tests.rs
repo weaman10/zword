@@ -629,3 +629,17 @@ fn a_sign_extended_arm_beside_an_unsigned_one_has_the_type_of_the_variable() {
     assert!(shown.contains(" ? "), "{shown}");
     assert!(shown.contains("(uint64_t)((int16_t)"), "{shown}");
 }
+
+/// `div esi; imul rax, rdx, 0x1f177d46`: the remainder is a `uint32_t` in C,
+/// the product has 64 bits.
+#[test]
+fn a_32_bit_remainder_is_widened_for_a_64_bit_product() {
+    let divide = &[0x89, 0xf8, 0x31, 0xd2, 0xf7, 0xf6][..];
+    let product = &[0x48, 0x69, 0xc2, 0x46, 0x7d, 0x17, 0x1f][..];
+    let shown = text(&[divide, product, RET]);
+    assert!(shown.contains("return (uint64_t)(uint32_t)("), "{shown}");
+    assert!(shown.contains(") * 0x1f177d46;"), "{shown}");
+    // Returned as it is, it needs no cast: mov rax, rdx.
+    let shown = text(&[divide, &[0x48, 0x89, 0xd0], RET]);
+    assert!(!shown.contains("(uint64_t)(uint32_t)("), "{shown}");
+}
