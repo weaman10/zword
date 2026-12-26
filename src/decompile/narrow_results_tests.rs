@@ -615,3 +615,17 @@ fn a_value_computed_for_the_return_on_one_path_is_the_result() {
     let shown = text(&[test, &[0x75, 10], product, &[0x48, 0x89, 0x02], RET]);
     assert!(shown.contains("void sub_10100("), "{shown}");
 }
+
+/// `v = c ? a : b;` with a `uint32_t` arm and an arm extended by its sign: C
+/// converts both arms to one type before the assignment.
+#[test]
+fn a_sign_extended_arm_beside_an_unsigned_one_has_the_type_of_the_variable() {
+    let shown = text(&[
+        &[0x85, 0xf6, 0x74, 6],                         // test esi, esi; je +6
+        &[0x48, 0x0f, 0xbf, 0x02, 0xeb, 7],             // movsx rax, word [rdx]; jmp +7
+        &[0x40, 0x0f, 0xb6, 0xc7, 0xc1, 0xe0, 7],       // movzx eax, dil; shl eax, 7
+        &[0x48, 0x89, 0x42, 8, 0xb8, 1, 0, 0, 0, 0xc3], // mov [rdx+8], rax; mov eax, 1
+    ]);
+    assert!(shown.contains(" ? "), "{shown}");
+    assert!(shown.contains("(uint64_t)((int16_t)"), "{shown}");
+}

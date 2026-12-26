@@ -7356,15 +7356,28 @@ impl Printer<'_> {
             return true;
         }
         line.text.push_str(" ? ");
+        // An arm printed with a signed type for a 64-bit variable.
+        let wide = self.tree.vars[var as usize].class == Class::Int;
+        let signs: Vec<bool> = [yes, no]
+            .into_iter()
+            .map(|statement| {
+                wide && set(statement).is_some_and(|value| {
+                    self.bits(value) == 64
+                        && self.tree.var(value).is_none_or(|own| own == var)
+                        && self.sign_extends(value)
+                })
+            })
+            .collect();
+        let signed = |statement: &Stmt| signs[usize::from(std::ptr::eq(statement, no))];
         if self.record {
             line.pieces.push(Piece::Arm { then_: true });
         }
-        self.choice_operand(&mut line, indent, then_, yes);
+        self.choice_operand(&mut line, indent, then_, yes, signed(yes) && !signed(no));
         line.text.push_str(" : ");
         if self.record {
             line.pieces.push(Piece::Arm { then_: false });
         }
-        self.choice_operand(&mut line, indent, else_, no);
+        self.choice_operand(&mut line, indent, else_, no, signed(no) && !signed(yes));
         line.text.push(';');
         self.push(line);
         true
@@ -7473,11 +7486,32 @@ impl Printer<'_> {
         }
     }
 
+    /// Whether the operation of `id` prints as a signed number that C extends
+    /// (`(int16_t)x`): an extension, or the arithmetic the lifter writes one as.
+    fn sign_extends(&self, id: ValueId) -> bool {
+        matches!(self.function.value(id).op, Op::Ext { signed: true, .. })
+            || (self.readable_text
+                && super::readable_text::sign_extension(self.function, id, |v| {
+                    self.tree.var(v).is_some()
+                })
+                .is_some())
+    }
+
     /// The value the one printed statement of an arm sets, appended to
     /// `line` as an operand of `?:`, with what the arm runs recorded in its
     /// order. The statement prints as `v = e;` on a line of its own, which
     /// gives `e` here.
-    fn choice_operand(&mut self, line: &mut Line, indent: usize, nodes: &[Node], statement: &Stmt) {
+    /// `wide` says that the arm needs the type of the variable: `v = e;`
+    /// converts a signed `e` by its sign, but beside a `uint32_t` arm C first
+    /// converts it to that type.
+    fn choice_operand(
+        &mut self,
+        line: &mut Line,
+        indent: usize,
+        nodes: &[Node],
+        statement: &Stmt,
+        wide: bool,
+    ) {
         let mark = self.lines.len();
         // What waits for a line runs before this one, not in the arm.
         let waiting = std::mem::take(&mut self.hidden);
@@ -7514,8 +7548,14 @@ impl Printer<'_> {
             .strip_suffix(';')
             .map_or(text.len(), str::len)
             .max(from);
+        if wide {
+            line.text.push_str("(uint64_t)(");
+        }
         let offset = line.text.len();
         line.text.push_str(&text[from..to]);
+        if wide {
+            line.text.push(')');
+        }
         for mut token in body.tokens {
             let at = token.start as usize;
             if at < from || at > to {
