@@ -596,3 +596,22 @@ fn code_that_an_exception_lands_in_keeps_the_register() {
     let text = run(false);
     assert!(!text.contains(HIGH), "{text}");
 }
+
+/// `test edi, 1; jne out; mov rax, rsi; imul rax, rdi; out: ret`: the product
+/// is made for the return alone, so the function has a result although the
+/// other path leaves RAX as it was.
+#[test]
+fn a_value_computed_for_the_return_on_one_path_is_the_result() {
+    let test = &[0xf7, 0xc7, 1, 0, 0, 0][..];
+    let product = &[0x48, 0x89, 0xf0, 0x48, 0x0f, 0xaf, 0xc7][..];
+    let shown = text(&[test, &[0x75, 7], product, RET]);
+    assert!(shown.contains("uint64_t sub_10100("), "{shown}");
+    assert!(shown.contains("rsi * rdi"), "{shown}");
+    // Only a copy of what was stored: mov rax, rsi; mov [rdx], rax.
+    let stored = &[0x48, 0x89, 0xf0, 0x48, 0x89, 0x02][..];
+    let shown = text(&[test, &[0x75, 6], stored, RET]);
+    assert!(shown.contains("void sub_10100("), "{shown}");
+    // The stored value itself: ...; imul rax, rdi; mov [rdx], rax.
+    let shown = text(&[test, &[0x75, 10], product, &[0x48, 0x89, 0x02], RET]);
+    assert!(shown.contains("void sub_10100("), "{shown}");
+}

@@ -1137,7 +1137,15 @@ pub(super) fn summarize(
 /// not an unbound result, and not a join that some path reaches with either. A
 /// function that leaves the register alone on one path does not return a
 /// value a caller could use.
+///
+/// One join is a value all the same: x86-64 code that computes RAX for the
+/// return alone on some path (`void_callees::made_for_return`).
 pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
+    set_on_every_path(function, var, value)
+        || super::void_callees::made_for_return(function, var, value)
+}
+
+fn set_on_every_path(function: &Function, var: VarId, value: ValueId) -> bool {
     // Only an unknown, an entry value and a join need the walk below; any
     // other value is one the function produced.
     if !matches!(

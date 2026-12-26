@@ -1633,6 +1633,75 @@ pub(super) fn left_at_copy(
     (!names.is_empty()).then_some(LeftAtReturn { joined: own, names })
 }
 
+/// Whether the join `value` that a return finds in RAX has, besides what the
+/// function received there, a value that an instruction computed and that
+/// nothing but the return reads: `test edi, 1; jne out; mov rax, rsi; imul rax,
+/// rdi; out: ret`. A compiler computes nothing for nothing, so the function has
+/// a result, and a text without it lost the computation. On the other path the
+/// source has no defined result, or it cannot be taken. What a call returned, a
+/// constant, or a value something else reads as well may be left over and says
+/// nothing. RAX is no argument register: where the register is one, its entry
+/// value is a parameter (`explicit_returns`).
+pub(super) fn made_for_return(function: &Function, var: VarId, value: ValueId) -> bool {
+    if !matches!(function.value(value).op, Op::Phi { .. }) || !function.var_is(var, "rax") {
+        return false;
+    }
+    let mut entry = false;
+    let mut made = Vec::new();
+    let mut set = vec![value];
+    let mut at = 0;
+    while at < set.len() {
+        let id = set[at];
+        at += 1;
+        let mut join = |input: ValueId| {
+            if !set.contains(&input) {
+                set.push(input);
+            }
+            set.len() <= MAX_JOINS
+        };
+        match &function.value(id).op {
+            Op::Unknown { .. } => return false,
+            Op::LiveIn(same) if *same == var => entry = true,
+            Op::Phi { inputs, .. } => {
+                if !inputs.iter().all(|&(_, input)| join(input)) {
+                    return false;
+                }
+            }
+            // `setbe al`: the rest of the register stays.
+            Op::Insert { lo: 0, into, .. } => {
+                made.push(id);
+                if !join(*into) {
+                    return false;
+                }
+            }
+            Op::Bin(..) | Op::Cmp { .. } | Op::Ext { .. } | Op::Neg(_) | Op::Not(_) => {
+                made.push(id);
+            }
+            _ => {}
+        }
+    }
+    if !entry || made.is_empty() {
+        return false;
+    }
+    let takers = Takers::new(function);
+    made.into_iter().any(|id| {
+        let reach = Reach::of(function, &takers, id, var);
+        if !reach.returned || reach.read || reach.passed {
+            return false;
+        }
+        // The operation under an extension to the whole register.
+        let inner = match function.value(id).op {
+            Op::Ext { v, .. } | Op::Insert { v, .. } => v,
+            _ => return true,
+        };
+        matches!(
+            function.value(inner).op,
+            Op::Bin(..) | Op::Cmp { .. } | Op::Ext { .. } | Op::Neg(_) | Op::Not(_)
+        ) && takers.values.of(inner).len() == 1
+            && takers.ends.of(inner).is_empty()
+    })
+}
+
 /// Which values of `function` are leftovers that nothing but returns reads. The
 /// text names one where a join takes it (`v1 = unknown_x0_4010`), and nothing
 /// is missing there: on that path the function gives its caller no result.
