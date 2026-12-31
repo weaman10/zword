@@ -1520,8 +1520,19 @@ pub(super) fn keep_typed(
             }
         }
     }
+    let mut joins: BTreeSet<ValueId> = BTreeSet::new();
     while let Some(id) = waiting.pop() {
         let Some((call, var)) = result_of(function, id) else {
+            // A join in front of the call: what a call on one of its paths
+            // left there is what this one keeps (`if (a) f(); g(); return b;`).
+            if let Op::Phi { inputs, .. } = &function.value(id).op
+                && joins.len() < MAX_JOINS
+                && joins.insert(id)
+            {
+                waiting.extend(inputs.iter().map(|&(_, input)| input).filter(|input| {
+                    (by_text(*input) || arguments.is_some()) && !found.contains_key(input)
+                }));
+            }
             continue;
         };
         let Op::Call(site) = &function.value(call).op else {
@@ -1534,7 +1545,8 @@ pub(super) fn keep_typed(
             continue;
         };
         found.insert(id, before);
-        if (by_text(before.0) || arguments.is_some()) && !found.contains_key(&before.0) {
+        let join = matches!(function.value(before.0).op, Op::Phi { .. });
+        if (join || by_text(before.0) || arguments.is_some()) && !found.contains_key(&before.0) {
             waiting.push(before.0);
         }
     }

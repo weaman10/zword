@@ -619,3 +619,31 @@ fn a_constant_count_of_a_double_shift_is_shown() {
     let (text, _) = text_under(&code, profile::current());
     assert!(!text.contains("count="), "{text}");
 }
+
+/// `if (a) put(q); put(q + 4); return b;` with `b` in EAX all the way: `put`
+/// returns nothing and leaves the register alone.
+#[test]
+fn a_value_is_kept_over_a_call_on_one_path_and_another_behind_the_join() {
+    use super::entry_registers_tests::Piece::{Call, Code};
+    use super::entry_registers_tests::{Program, RET, X86_64};
+
+    let program = Program::new(
+        X86_64,
+        &[
+            // mov [rdi+4], edx; ret
+            &[Code(&[0x89, 0x57, 0x04, 0xc3])],
+            &[
+                // mov eax, esi; test edx, edx; je over the call
+                Code(&[0x89, 0xf0, 0x85, 0xd2, 0x74, 0x05]),
+                Call(0),
+                // add rdi, 16
+                Code(&[0x48, 0x83, 0xc7, 0x10]),
+                Call(0),
+                RET,
+            ],
+        ],
+    );
+    let text = program.text(1);
+    assert!(!text.contains("= f0("), "{text}");
+    assert!(text.contains("= (uint32_t)rsi;"), "{text}");
+}
