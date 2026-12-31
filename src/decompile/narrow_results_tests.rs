@@ -596,3 +596,26 @@ fn code_that_an_exception_lands_in_keeps_the_register() {
     let text = run(false);
     assert!(!text.contains(HIGH), "{text}");
 }
+
+/// `shld rax, rsi, 7` and `shld rax, rsi, 20`: no register holds the count, so
+/// the text has to say it. The same for `rcl rax, 3`.
+#[test]
+fn a_constant_count_of_a_double_shift_is_shown() {
+    let shifted = |count: u8| {
+        // mov rax, rdi; shld rax, rsi, count; ret
+        let code = [&[0x48, 0x89, 0xf8, 0x48, 0x0f, 0xa4, 0xf0, count, 0xc3][..]];
+        text_under(&code, profile::current()).0
+    };
+    assert!(shifted(7).contains("count=7)"), "{}", shifted(7));
+    assert!(shifted(20).contains("count=0x14)"), "{}", shifted(20));
+    // mov rax, rdi; add rax, rsi; rcl rax, 3; ret
+    let code = [&[
+        0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0x48, 0xc1, 0xd0, 3, 0xc3,
+    ][..]];
+    let (text, _) = text_under(&code, profile::current());
+    assert!(text.contains("count=3)"), "{text}");
+    // mov rax, rdi; mov ecx, edx; shld rax, rsi, cl; ret
+    let code = [&[0x48, 0x89, 0xf8, 0x89, 0xd1, 0x48, 0x0f, 0xa5, 0xf0, 0xc3][..]];
+    let (text, _) = text_under(&code, profile::current());
+    assert!(!text.contains("count="), "{text}");
+}

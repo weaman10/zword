@@ -5157,6 +5157,28 @@ impl Printer<'_> {
                 value.basis,
             );
         }
+        // The constant count of SHLD, SHRD, RCL and RCR, which no register
+        // read shows; a count in CL is printed above as RCX.
+        let count = match effect.as_ref() {
+            Effect::X86DoubleShift { count, .. } => Some(count.as_ref()),
+            Effect::X86RotateCarry { count, .. } => Some(count),
+            _ => None,
+        };
+        if self.outputs_027
+            && let Some(IrValue::Constant { value: count, .. }) = count
+        {
+            if !std::mem::replace(&mut first, false) {
+                line.text.push_str(", ");
+            }
+            line.text.push_str("count=");
+            self.token(
+                line,
+                &literal(u128::from(*count)),
+                TokenKind::Literal,
+                value.origin,
+                value.basis,
+            );
+        }
         // The new index of TCHANGEF and TCHANGEB (semantic profile bit 65):
         // an immediate, which no register read shows, or the low 7 bits of
         // the register printed above.
