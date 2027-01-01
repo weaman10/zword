@@ -298,8 +298,13 @@ fn only_returned(
     rounds: bool,
     steps: &mut usize,
 ) -> bool {
-    let copy =
-        instruction.mnemonic() == Mnemonic::Mov && instruction.op1_kind() == OpKind::Register;
+    // `mov eax, eax` copies nothing: it makes 64 bits of the lower 32.
+    let extends = rounds
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op0_register().full_register() == instruction.op1_register().full_register();
+    let copy = instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op1_kind() == OpKind::Register
+        && !extends;
     // Eight vector registers pass arguments.
     let count = clear_of(instruction).is_some()
         || (instruction.mnemonic() == Mnemonic::Mov

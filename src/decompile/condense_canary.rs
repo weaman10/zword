@@ -472,39 +472,48 @@ pub fn run_and_simplify(
                 break;
             }
         }
-        let again = simplify::run(
-            function,
-            &simplify::Options {
-                work_budget: options.work_budget.saturating_sub(stats.work),
-                ..options.clone()
-            },
-        );
-        stats.values_after = again.values_after;
-        stats.placed_after = again.placed_after;
-        stats.rounds += again.rounds;
-        stats.rewrites += again.rewrites;
-        stats.forwards += again.forwards;
-        stats.merged += again.merged;
-        stats.constants += again.constants;
-        stats.folded_branches += again.folded_branches;
-        stats.removed_blocks += again.removed_blocks;
-        stats.dead_values += again.dead_values;
-        stats.eliminated_dead += again.eliminated_dead;
-        stats.eliminated_forwarded += again.eliminated_forwarded;
-        stats.eliminated_never_executed += again.eliminated_never_executed;
-        if stats.fired.len() < again.fired.len() {
-            stats.fired.resize(again.fired.len(), 0);
-        }
-        for (total, count) in stats.fired.iter_mut().zip(&again.fired) {
-            *total += count;
-        }
-        stats.limit = again.limit;
-        stats.work += again.work;
+        again(function, options, &mut stats);
         if stats.limit.is_some() || !status {
             break;
         }
     }
     stats
+}
+
+/// Simplification once more, with what `stats` left of the budget; adds its counts.
+pub(super) fn again(
+    function: &mut Function,
+    options: &simplify::Options,
+    stats: &mut simplify::Stats,
+) {
+    let again = simplify::run(
+        function,
+        &simplify::Options {
+            work_budget: options.work_budget.saturating_sub(stats.work),
+            ..options.clone()
+        },
+    );
+    stats.values_after = again.values_after;
+    stats.placed_after = again.placed_after;
+    stats.rounds += again.rounds;
+    stats.rewrites += again.rewrites;
+    stats.forwards += again.forwards;
+    stats.merged += again.merged;
+    stats.constants += again.constants;
+    stats.folded_branches += again.folded_branches;
+    stats.removed_blocks += again.removed_blocks;
+    stats.dead_values += again.dead_values;
+    stats.eliminated_dead += again.eliminated_dead;
+    stats.eliminated_forwarded += again.eliminated_forwarded;
+    stats.eliminated_never_executed += again.eliminated_never_executed;
+    if stats.fired.len() < again.fired.len() {
+        stats.fired.resize(again.fired.len(), 0);
+    }
+    for (total, count) in stats.fired.iter_mut().zip(&again.fired) {
+        *total += count;
+    }
+    stats.limit = again.limit;
+    stats.work += again.work;
 }
 
 #[cfg(test)]

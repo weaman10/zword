@@ -2767,8 +2767,21 @@ fn native_forked(
                 };
                 stats.constants += folded;
                 let rounds = stats.rounds;
-                let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
+                let mut stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
                 let pending = (folded > 0 || canary) && stats.rounds == rounds;
+                // Before the width of a result is settled: a side that never
+                // runs can leave a byte in the register.
+                if profile.has_outputs_027()
+                    && stats.limit.is_none()
+                    && side
+                        .as_ref()
+                        .is_some_and(|side| side.architecture == "x86_64")
+                {
+                    super::implied_branches::run(&mut function, |function| {
+                        super::condense_canary::again(function, &options, &mut stats);
+                        stats.limit.is_none()
+                    });
+                }
                 if profile.has_outputs_025_later()
                     && stats.limit.is_none()
                     && !super::entry_registers::keeps_result(

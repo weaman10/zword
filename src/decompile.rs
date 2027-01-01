@@ -138,6 +138,7 @@ pub(crate) mod i386_pushes;
 #[cfg(test)]
 mod i386_pushes_tests;
 pub mod id_hash;
+mod implied_branches;
 pub mod inferred_types;
 #[cfg(test)]
 mod inside_frame_tests;
