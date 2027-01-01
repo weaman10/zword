@@ -2927,3 +2927,68 @@ fn an_x86_64_call_shows_an_argument_that_is_only_passed_on() {
     let text = windows.answer(1, profile::current()).text();
     assert!(text.contains("(rcx + 8, rdx)"), "{text}");
 }
+
+/// What the callee of an x86-64 call puts away in its frame is an argument if it
+/// takes the value back and uses it.
+#[test]
+fn an_argument_that_the_callee_puts_away_in_its_frame_is_passed_on() {
+    use crate::decompile::entry_registers_tests::Piece::{Call, Code, Jump};
+    use crate::decompile::entry_registers_tests::{Program, RET, X86_64};
+    use crate::decompile::profile;
+
+    // add rdi, 8; call; mov eax, 3; ret
+    let calls = |callee: &'static [u8]| {
+        let program = Program::new(
+            X86_64,
+            &[
+                &[Code(callee)],
+                &[
+                    Code(&[0x48, 0x83, 0xc7, 8]),
+                    Call(0),
+                    Code(&[0xb8, 3, 0, 0, 0]),
+                    RET,
+                ],
+            ],
+        );
+        program.answer(1, profile::current()).text()
+    };
+    // mov [rsp-8], rsi; mov eax, [rdi]; add rax, [rsp-8]; ret
+    let text = calls(&[
+        0x48, 0x89, 0x74, 0x24, 0xf8, 0x8b, 0x07, 0x48, 0x03, 0x44, 0x24, 0xf8, 0xc3,
+    ]);
+    assert!(text.contains("f0(rdi + 8, rsi)"), "{text}");
+    let room = [
+        // push rsi; mov dword [rdi], 1; pop rax; ret
+        &[0x56, 0xc7, 0x07, 1, 0, 0, 0, 0x58, 0xc3][..],
+        // mov [rsp-8], rsi; mov dword [rdi], 1; ret
+        &[0x48, 0x89, 0x74, 0x24, 0xf8, 0xc7, 0x07, 1, 0, 0, 0, 0xc3],
+    ];
+    for callee in room {
+        let text = calls(callee);
+        assert!(text.contains("f0(rdi + 8)"), "{text}");
+    }
+
+    // f(a, b, c) { g(a, b); return h(a, -1, c); } takes C back from RBX:
+    // push rbx; push r14; push rax; mov rbx, rdx; mov r14, rdi; call;
+    // mov rdi, r14; mov esi, -1; mov rdx, rbx; add rsp, 8; pop r14; pop rbx; jmp
+    let program = Program::new(
+        X86_64,
+        &[
+            // mov [rdi], esi; ret
+            &[Code(&[0x89, 0x37, 0xc3])],
+            // mov [rdi], esi; mov [rdi+8], rdx; ret
+            &[Code(&[0x89, 0x37, 0x48, 0x89, 0x57, 8, 0xc3])],
+            &[
+                Code(&[0x53, 0x41, 0x56, 0x50, 0x48, 0x89, 0xd3, 0x49, 0x89, 0xfe]),
+                Call(0),
+                Code(&[
+                    0x4c, 0x89, 0xf7, 0xbe, 0xff, 0xff, 0xff, 0xff, 0x48, 0x89, 0xda, 0x48, 0x83,
+                    0xc4, 8, 0x41, 0x5e, 0x5b,
+                ]),
+                Jump(1),
+            ],
+        ],
+    );
+    let text = program.answer(2, profile::current()).text();
+    assert!(text.contains("f1(rdi, 0xffffffff, rdx)"), "{text}");
+}

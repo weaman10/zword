@@ -131,11 +131,42 @@ pub(super) fn uses_received(function: &Function, vars: &[Option<VarId>]) -> u32 
     used
 }
 
+/// Whether a store of an argument register in the frame, `offset` bytes from the
+/// stack pointer at the entry, says that the register may not be an argument. A
+/// System V function with a variable argument list asks AL, so it is known; one of
+/// Microsoft x64 stores the registers in the home space above the return address.
+fn may_be_for_va_arg(convention: CallConvention, offset: i64, reads: &BodyReads) -> bool {
+    match convention {
+        CallConvention::SysvAmd64 => reads.variadic,
+        CallConvention::MicrosoftX64 => offset >= 0,
+        _ => true,
+    }
+}
+
+/// Whether a number in front of an argument register can be the tag of a value
+/// whose second register holds nothing. Tags count from zero, or take a value that
+/// the payload cannot have. In x86-64 code -1 and its neighbours are no tag.
+pub(super) fn can_be_tag(function: &Function, value: ValueId, convention: CallConvention) -> bool {
+    let plain = match function.value(value).op {
+        Op::Ext { v, .. } => v,
+        _ => value,
+    };
+    let bits = function.value(plain).bits;
+    let negative = match &function.value(plain).op {
+        Op::Const(constant) => {
+            let all = [32, 64].contains(&bits).then(|| u128::MAX >> (128 - bits));
+            all.is_some_and(|all| all - (constant.get() & all) < 128)
+        }
+        _ => false,
+    };
+    is_number(function, value) && (convention == CallConvention::Aapcs64 || !negative)
+}
+
 /// The registers of `vars` of whose received value something uses a bit. An x86-64
 /// instruction that writes the low part of a register (`setne r8b`) names the rest
 /// of it as well, and `xor r9d, r9d` all of it. Neither is a use, and neither is a
-/// flag that nothing looks at.
-fn needed(function: &Function, vars: &[Option<VarId>]) -> u32 {
+/// flag that nothing looks at, or a place in the frame that nothing uses.
+fn needed(function: &Function, vars: &[Option<VarId>], sp: Option<VarId>) -> u32 {
     let all = |bits: u16| u128::MAX >> (128 - u32::from(bits.clamp(1, 128)));
     let mut wanted = vec![0u128; function.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
@@ -147,8 +178,22 @@ fn needed(function: &Function, vars: &[Option<VarId>]) -> u32 {
         }
         wanted[id as usize]
     };
-    for &id in function.blocks.iter().flat_map(|block| &block.body) {
+    let in_frame = |addr: ValueId| sp.and_then(|sp| deep_stack_offset(function, addr, sp));
+    let body = || function.blocks.iter().flat_map(|block| &block.body);
+    // `push rdx` can just make room, and code that is not optimized also puts away
+    // what holds nothing. Of use is what the body takes back and uses.
+    let kept: Vec<(i64, i64, ValueId)> = body()
+        .filter_map(|&id| match function.value(id).op {
+            Op::Store { addr, v, .. } => {
+                let at = in_frame(addr)?;
+                Some((at, at + i64::from(function.value(v).bits / 8), v))
+            }
+            _ => None,
+        })
+        .collect();
+    for &id in body() {
         match &function.value(id).op {
+            Op::Store { addr, .. } | Op::Load { addr, .. } if in_frame(*addr).is_some() => {}
             Op::Call(site) => {
                 if let Target::Indirect { value } = site.target {
                     ask(value, u128::MAX, &mut work);
@@ -181,6 +226,11 @@ fn needed(function: &Function, vars: &[Option<VarId>]) -> u32 {
         }
         for &(loc, value) in values.into_iter().flatten() {
             for value in put_there(function, value, loc.var()) {
+                // `pop rax` in front of the end can just take the room back.
+                if matches!(function.value(value).op, Op::Load { addr, .. } if in_frame(addr).is_some())
+                {
+                    continue;
+                }
                 ask(value, u128::MAX, &mut work);
             }
         }
@@ -243,6 +293,19 @@ fn needed(function: &Function, vars: &[Option<VarId>]) -> u32 {
             Op::Bin(BinaryOp::Or | BinaryOp::Xor, a, b) => {
                 ask(*a, bits, &mut work);
                 ask(*b, bits, &mut work);
+            }
+            Op::Load { addr, .. } if let Some(at) = in_frame(*addr) => {
+                let end = at + i64::from(value.bits / 8);
+                for &(from, _, v) in kept.iter().filter(|kept| kept.0 < end && at < kept.1) {
+                    // A later part of the slot is one of the value.
+                    let skipped = (at - from).clamp(0, 15) * 8;
+                    let bits = if from > at {
+                        u128::MAX
+                    } else {
+                        bits << skipped
+                    };
+                    ask(v, bits, &mut work);
+                }
             }
             op if only_computes(op) => op.for_each_operand(|value| {
                 ask(value, u128::MAX, &mut work);
@@ -447,7 +510,8 @@ pub(super) fn of_body(
         if let Op::Store { addr, v, .. } = function.value(id).op {
             let held = received(v);
             stored |= held;
-            if sp.is_some_and(|sp| deep_stack_offset(function, addr, sp).is_some()) {
+            let offset = sp.and_then(|sp| deep_stack_offset(function, addr, sp));
+            if offset.is_some_and(|offset| may_be_for_va_arg(convention, offset, reads)) {
                 let kept = (0..end).find(|&at| held >> at & 1 != 0 && kept_first(at, block));
                 end = kept.unwrap_or(end);
             }
@@ -467,7 +531,7 @@ pub(super) fn of_body(
     }
     let mut read = reads.taken & !reads.rest | reads.moved;
     if convention != CallConvention::Aapcs64 {
-        read &= needed(function, &vars);
+        read &= needed(function, &vars, sp);
     }
     let mut shown = Shown {
         read: read & ((1u32 << end) - 1),
@@ -493,7 +557,7 @@ pub(super) fn of_body(
     };
     let of_value = |index: usize, value: ValueId| match function.value(value).op {
         Op::LiveIn(var) if vars[index] == Some(var) => Holds::Received,
-        _ if is_number(function, value) => Holds::Number,
+        _ if can_be_tag(function, value, convention) => Holds::Number,
         _ => Holds::Other,
     };
     for &id in body {

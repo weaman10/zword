@@ -4724,7 +4724,7 @@ fn go_on_by_reads(
         || !args.iter().all(in_register)
         || args
             .last()
-            .is_none_or(|last| shown_arguments::is_number(function, last.value))
+            .is_none_or(|last| shown_arguments::can_be_tag(function, last.value, convention))
     {
         return;
     }
@@ -4747,7 +4747,10 @@ fn go_on_by_reads(
             || closed
                 .is_some_and(|closed| closed.uses_received(function, registers) >> index & 1 != 0)
     };
-    if !(1..listed).all(used) {
+    if !(1..listed).all(used)
+        && !(convention != CallConvention::Aapcs64
+            && (stack.read_since).is_some_and(|at| behind_a_call(function, calls_at, at.address)))
+    {
         return;
     }
     let wanted = (1u32 << (listed + received.len())) - (1 << listed);
@@ -4774,6 +4777,38 @@ fn go_on_by_reads(
         stack.incomplete = true;
         stack.unmet = Some(registers[more]);
     }
+}
+
+/// Whether every way from the entry to the instruction at `address` leads over a
+/// call. An argument register that holds there what the function received was put
+/// back, as `mov rdx, rbx` does in front of `jmp g`, and no compiler puts back what
+/// is no argument.
+fn behind_a_call(function: &Function, calls_at: &BTreeSet<InsnIx>, address: u64) -> bool {
+    let Some(at) = function
+        .insns
+        .iter()
+        .position(|insn| insn.address == address)
+    else {
+        return false;
+    };
+    let mut reached = vec![false; function.blocks.len()];
+    let mut waiting = vec![0];
+    while let Some(index) = waiting.pop() {
+        if std::mem::replace(&mut reached[index as usize], true) {
+            continue;
+        }
+        let block = &function.blocks[index as usize];
+        let (first, end) = (block.first_insn, block.first_insn + block.insn_count);
+        let here = (first as usize..end as usize).contains(&at);
+        let call = calls_at.range(first..end).next();
+        match call {
+            Some(&call) if here && (call as usize) < at => {}
+            _ if here => return false,
+            Some(_) => {}
+            None => waiting.extend(block.term.successors()),
+        }
+    }
+    true
 }
 
 /// Up to where the registers a function set are arguments of a call
