@@ -43,7 +43,7 @@ fn mask(bits: u16) -> u128 {
 
 /// The bits at and below the highest demanded one: what addition,
 /// subtraction, multiplication and negation need of their operands.
-fn low_fill(demand: u128) -> u128 {
+pub(super) fn low_fill(demand: u128) -> u128 {
     if demand == 0 {
         0
     } else {

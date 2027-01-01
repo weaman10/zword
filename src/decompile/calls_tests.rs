@@ -2854,3 +2854,76 @@ fn a_declared_parameter_stays_where_the_code_of_the_callee_reads_none() {
     assert_eq!(held(1, &ReadsNone), Some(Held::Set));
     assert_eq!(held(0, &NoCallees), Some(Held::Set));
 }
+
+/// `put(p + 2, x)` in a function that received `x` in the register that passes it:
+/// the code of `put` shows that it takes two arguments.
+#[test]
+fn an_x86_64_call_shows_an_argument_that_is_only_passed_on() {
+    use crate::decompile::entry_registers_tests::Piece::{self, Call, Code};
+    use crate::decompile::entry_registers_tests::{PE64, Program, RET, X86_64, parameters};
+    use crate::decompile::profile;
+
+    // add rdi, 8; call; mov eax, 3; ret
+    const NEXT: Piece = Code(&[0x48, 0x83, 0xc7, 8]);
+    const THREE: Piece = Code(&[0xb8, 3, 0, 0, 0]);
+    let calls = |callee: &'static [u8]| {
+        Program::new(X86_64, &[&[Code(callee)], &[NEXT, Call(0), THREE, RET]])
+    };
+    // mov [rdi], esi; ret
+    let put = calls(&[0x89, 0x37, 0xc3]);
+    let text = put.text(1);
+    assert!(text.contains("f0(rdi + 8, rsi)"), "{text}");
+    assert_eq!(parameters(&text, 1).len(), 2, "{text}");
+    // The profile before keeps its text.
+    let before = put.answer(1, profile::before_outputs_027()).text();
+    assert!(before.contains("f0(rdi + 8)"), "{before}");
+
+    let alone = [
+        // mov dword [rdi], 1; ret
+        &[0xc7, 0x07, 1, 0, 0, 0, 0xc3][..],
+        // xor esi, esi; mov [rdi], esi; ret
+        &[0x31, 0xf6, 0x89, 0x37, 0xc3],
+        // cmp dword [rdi], 0; setne sil; je +9; cmp dword [rdi+4], 0; setne sil;
+        // nop; test sil, sil; setne al; ret
+        &[
+            0x83, 0x3f, 0, 0x40, 0x0f, 0x95, 0xc6, 0x74, 9, 0x83, 0x7f, 4, 0, 0x40, 0x0f, 0x95,
+            0xc6, 0x90, 0x40, 0x84, 0xf6, 0x0f, 0x95, 0xc0, 0xc3,
+        ],
+        // mov sil, [rdi]; and esi, 15; mov [rdi], esi; ret
+        &[0x40, 0x8a, 0x37, 0x83, 0xe6, 15, 0x89, 0x37, 0xc3],
+    ];
+    for callee in alone {
+        let text = calls(callee).text(1);
+        assert!(text.contains("f0(rdi + 8)"), "{text}");
+        assert_eq!(parameters(&text, 1).len(), 1, "{text}");
+    }
+
+    // Behind a first call RSI no longer holds what the function received:
+    // push rbx; mov rbx, rdi; call; lea rdi, [rbx+8]; call; pop rbx; ret
+    let twice = Program::new(
+        X86_64,
+        &[
+            &[Code(&[0x89, 0x37, 0xc3])],
+            &[
+                Code(&[0x53, 0x48, 0x89, 0xfb]),
+                Call(0),
+                Code(&[0x48, 0x8d, 0x7b, 8]),
+                Call(0),
+                Code(&[0x5b, 0xc3]),
+            ],
+        ],
+    );
+    let text = twice.answer(1, profile::current()).text();
+    assert!(!text.contains("+ 8, rsi)"), "{text}");
+
+    // mov [rcx], edx; ret, and add rcx, 8 in front of the call.
+    let windows = Program::new(
+        PE64,
+        &[
+            &[Code(&[0x89, 0x11, 0xc3])],
+            &[Code(&[0x48, 0x83, 0xc1, 8]), Call(0), THREE, RET],
+        ],
+    );
+    let text = windows.answer(1, profile::current()).text();
+    assert!(text.contains("(rcx + 8, rdx)"), "{text}");
+}

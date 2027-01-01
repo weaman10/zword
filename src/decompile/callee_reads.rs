@@ -4804,7 +4804,7 @@ impl StoredReads {
         Some(body)
     }
 
-    /// The arguments of the function at `entry` that ARM64 code shows for certain
+    /// The arguments of the function at `entry` that its code shows for certain
     /// (`CalleeSource::list_reads`): those of its own body, and those that it hands
     /// on as they came to a function that shows them. The code is only read whole
     /// where a look at its beginning leaves one of `wanted` open.
@@ -4815,13 +4815,18 @@ impl StoredReads {
         wanted: u32,
         names: &dyn CalleeSource,
     ) -> Option<u32> {
-        if convention != CallConvention::Aapcs64 {
-            return None;
-        }
         let image = self.image()?;
-        let may = u32::from(self.keep(&self.first_looks, entry, || {
-            a64_first_look::may_read(image, entry)
-        }));
+        let may = match convention {
+            CallConvention::Aapcs64 => u32::from(self.keep(&self.first_looks, entry, || {
+                a64_first_look::may_read(image, entry)
+            })),
+            // What the callee is known to read at all. Most of the bodies are
+            // kept from other questions.
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64 => {
+                self.argument_reads(entry, convention)?
+            }
+            _ => return None,
+        };
         if may & wanted == 0 {
             return None;
         }

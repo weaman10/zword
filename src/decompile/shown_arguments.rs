@@ -1,4 +1,4 @@
-//! The arguments that the code of an ARM64 function shows for certain.
+//! The arguments that the code of an ARM64 or x86-64 function shows for certain.
 //!
 //! A call hands on what its function received by leaving the register alone.
 //! Only the callee then shows that there is an argument, and one that it does
@@ -28,11 +28,12 @@ use std::cell::OnceCell;
 
 use smallvec::{SmallVec, smallvec};
 
-use super::callee_reads::BodyReads;
+use super::callee_reads::{BodyReads, gives_the_same};
 use super::calls::{argument_registers, stack_pointer, unnamed_may_change};
+use super::condense_demand::low_fill;
 use super::hir::{ArgLoc, Function, IntrinsicDef, Op, Target, Terminator, ValueId, VarId};
 use super::stack_arguments::deep_stack_offset;
-use crate::ir::{Aarch64SystemOp, BinaryOp, CallConvention, Effect};
+use crate::ir::{Aarch64SystemOp, BinaryOp, CallConvention, Effect, X86SystemOp};
 
 /// Constants from here on can be addresses.
 const FIRST_ADDRESS: u128 = 0x1000;
@@ -86,6 +87,9 @@ fn calls_the_system(effect: &Effect) -> bool {
         Effect::Aarch64System {
             op: SupervisorCall | HypervisorCall | SecureMonitorCall,
             ..
+        } | Effect::X86System {
+            op: X86SystemOp::Syscall,
+            ..
         }
     )
 }
@@ -125,6 +129,182 @@ pub(super) fn uses_received(function: &Function, vars: &[Option<VarId>]) -> u32 
         }
     }
     used
+}
+
+/// The registers of `vars` of whose received value something uses a bit. An x86-64
+/// instruction that writes the low part of a register (`setne r8b`) names the rest
+/// of it as well, and `xor r9d, r9d` all of it. Neither is a use, and neither is a
+/// flag that nothing looks at.
+fn needed(function: &Function, vars: &[Option<VarId>]) -> u32 {
+    let all = |bits: u16| u128::MAX >> (128 - u32::from(bits.clamp(1, 128)));
+    let mut wanted = vec![0u128; function.values.len()];
+    let mut work: Vec<ValueId> = Vec::new();
+    let mut ask = |id: ValueId, bits: u128, work: &mut Vec<ValueId>| {
+        let more = bits & all(function.value(id).bits) & !wanted[id as usize];
+        if more != 0 {
+            wanted[id as usize] |= more;
+            work.push(id);
+        }
+        wanted[id as usize]
+    };
+    for &id in function.blocks.iter().flat_map(|block| &block.body) {
+        match &function.value(id).op {
+            Op::Call(site) => {
+                if let Target::Indirect { value } = site.target {
+                    ask(value, u128::MAX, &mut work);
+                }
+                for arg in site.args.iter() {
+                    let ArgLoc::Register(var) = arg.loc;
+                    for value in put_there(function, arg.value, var) {
+                        ask(value, u128::MAX, &mut work);
+                    }
+                }
+            }
+            op if !only_computes(op) => op.for_each_operand(|value| {
+                ask(value, u128::MAX, &mut work);
+            }),
+            _ => {}
+        }
+    }
+    for block in &function.blocks {
+        let (read, values) = match &block.term {
+            Terminator::Branch { cond, .. } => (Some(*cond), None),
+            Terminator::Switch { sel, .. } => (Some(*sel), None),
+            Terminator::IndirectJump { target, values, .. } => (Some(*target), Some(values)),
+            Terminator::Unrecovered { values, .. } | Terminator::Return { values, .. } => {
+                (None, Some(values))
+            }
+            _ => (None, None),
+        };
+        if let Some(read) = read {
+            ask(read, u128::MAX, &mut work);
+        }
+        for &(loc, value) in values.into_iter().flatten() {
+            for value in put_there(function, value, loc.var()) {
+                ask(value, u128::MAX, &mut work);
+            }
+        }
+    }
+    let mut needed = 0u32;
+    while let Some(id) = work.pop() {
+        let value = function.value(id);
+        let bits = ask(id, 0, &mut work);
+        let constant = |id: ValueId| match &function.value(id).op {
+            Op::Const(constant) => Some(constant.get()),
+            _ => None,
+        };
+        match &value.op {
+            Op::LiveIn(var) => {
+                let index = vars.iter().position(|&known| known == Some(*var));
+                needed |= index.map_or(0, |index| 1 << index);
+            }
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs.iter() {
+                    ask(input, bits, &mut work);
+                }
+            }
+            Op::Insert { lo, into, v } => {
+                let part = all(function.value(*v).bits) << lo;
+                ask(*into, bits & !part, &mut work);
+                ask(*v, (bits & part) >> lo, &mut work);
+            }
+            Op::Extract { lo, v } => {
+                ask(*v, bits << lo, &mut work);
+            }
+            Op::Ext { signed, v } => {
+                let part = all(function.value(*v).bits);
+                let sign = *signed && bits & !part != 0;
+                let sign = if sign { part ^ part >> 1 } else { 0 };
+                ask(*v, bits & part | sign, &mut work);
+            }
+            Op::Bin(op, a, b) | Op::Flags { op, a, b, .. }
+                if gives_the_same(function, *op, *a, *b) => {}
+            // The flags of `and edx, 0xf` are those of its result.
+            Op::Bin(BinaryOp::And, a, b)
+            | Op::Flags {
+                op: BinaryOp::And,
+                a,
+                b,
+                prev: None,
+                ..
+            } => {
+                let bits = if matches!(value.op, Op::Bin(..)) {
+                    bits
+                } else {
+                    u128::MAX
+                };
+                ask(*a, bits & constant(*b).unwrap_or(u128::MAX), &mut work);
+                ask(*b, bits & constant(*a).unwrap_or(u128::MAX), &mut work);
+            }
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply, a, b) => {
+                ask(*a, low_fill(bits), &mut work);
+                ask(*b, low_fill(bits), &mut work);
+            }
+            Op::Bin(BinaryOp::Or | BinaryOp::Xor, a, b) => {
+                ask(*a, bits, &mut work);
+                ask(*b, bits, &mut work);
+            }
+            op if only_computes(op) => op.for_each_operand(|value| {
+                ask(value, u128::MAX, &mut work);
+            }),
+            // Asked for above, whether or not something uses the result.
+            _ => {}
+        }
+    }
+    needed
+}
+
+/// The values that the function put in the register `var`, of which a call or a
+/// jump finds `value` there. What the function received in the register is none of
+/// them, and of a byte or a flag written to its low part only that is.
+fn put_there(function: &Function, value: ValueId, var: VarId) -> SmallVec<[ValueId; 8]> {
+    let mut seen: SmallVec<[ValueId; 8]> = smallvec![value];
+    let mut next = 0;
+    while let Some(&value) = seen.get(next) {
+        next += 1;
+        let mut look = |value: ValueId| {
+            if !seen.contains(&value) {
+                seen.push(value);
+            }
+        };
+        match &function.value(value).op {
+            Op::Phi { inputs, .. } => inputs.iter().for_each(|&(_, input)| look(input)),
+            Op::Insert { v, .. } => look(*v),
+            _ => {}
+        }
+        if seen.len() > MAX_JOINED {
+            break;
+        }
+    }
+    seen.retain(|value| match &function.value(*value).op {
+        Op::LiveIn(from) => *from != var,
+        Op::Phi { .. } | Op::Insert { .. } => false,
+        _ => true,
+    });
+    seen
+}
+
+/// Whether an operation does nothing but give its value.
+fn only_computes(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Const(_)
+            | Op::LiveIn(_)
+            | Op::Phi { .. }
+            | Op::Unknown { .. }
+            | Op::Bin(..)
+            | Op::Not(_)
+            | Op::Neg(_)
+            | Op::Ext { .. }
+            | Op::Extract { .. }
+            | Op::Insert { .. }
+            | Op::Flags { .. }
+            | Op::FlagBit { .. }
+            | Op::Cond { .. }
+            | Op::Cmp { .. }
+            | Op::FloatCmp { .. }
+            | Op::Select { .. }
+    )
 }
 
 /// What a move from another register copies: `mov x20, x2` is an OR with zero.
@@ -285,7 +465,10 @@ pub(super) fn of_body(
     if stored == (1 << registers.len()) - 1 {
         end = 0;
     }
-    let read = reads.taken & !reads.rest | reads.moved;
+    let mut read = reads.taken & !reads.rest | reads.moved;
+    if convention != CallConvention::Aapcs64 {
+        read &= needed(function, &vars);
+    }
     let mut shown = Shown {
         read: read & ((1u32 << end) - 1),
         handed: Vec::new(),

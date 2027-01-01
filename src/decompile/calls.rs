@@ -825,7 +825,7 @@ pub trait CalleeSource {
 
     /// The arguments that the code of the function at `address` shows for certain
     /// (`shown_arguments`), as a mask over the argument registers. Asked under the
-    /// 0.2.7 outputs, for a direct call of ARM64 code whose list may go on
+    /// 0.2.7 outputs, for a direct call of ARM64 or x86-64 code whose list may go on
     /// ([`go_on_by_reads`]). None may stand for an answer without any of `wanted`.
     fn list_reads(&self, _address: u64, _convention: CallConvention, _wanted: u32) -> Option<u32> {
         None
@@ -4682,11 +4682,14 @@ fn without_carried<'a>(
 /// Whether the list of a call goes on in an image of this kind where the code of
 /// the callee reads more ([`go_on_by_reads`]). Asked under the 0.2.7 outputs.
 pub(super) fn goes_on_by_reads(format: &str, architecture: &str) -> bool {
-    matches!((format, architecture), ("elf" | "macho" | "pe", "aarch64"))
+    matches!(
+        (format, architecture),
+        ("elf" | "macho" | "pe", "aarch64" | "x86_64")
+    )
 }
 
-/// Goes on behind the inferred list of a direct call of ARM64 code: `adds(&sum,
-/// bytes, count)` in a function that received the last two in the same
+/// Goes on behind the inferred list of a direct call of ARM64 or x86-64 code:
+/// `adds(&sum, bytes, count)` in a function that received the last two in the same
 /// registers. A compiler leaves such arguments alone, so nothing that the
 /// function wrote shows them. The code of the callee does. It is asked where the
 /// register behind the list holds on every path what the function received, and
@@ -4703,8 +4706,14 @@ fn go_on_by_reads(
     args: &mut Vec<RecoveredArg>,
     stack: &mut StackEvidence<'_>,
 ) {
-    let (Target::Direct { address }, Some(convention @ CallConvention::Aapcs64)) =
-        (site.target, site.convention)
+    let (
+        Target::Direct { address },
+        Some(
+            convention @ (CallConvention::Aapcs64
+            | CallConvention::SysvAmd64
+            | CallConvention::MicrosoftX64),
+        ),
+    ) = (site.target, site.convention)
     else {
         return;
     };
