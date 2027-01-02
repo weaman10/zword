@@ -75,6 +75,13 @@ mod translated_tests;
 
 use known::{FnSig, K, Layout, To};
 
+/// How far outside a stack buffer, in bytes, an index can be based that reaches into it
+/// (`a[i - 1]`, `a[i - 8]`).
+const NEAR_BUFFER: i64 = 64;
+
+/// Variables that one frame address is followed through.
+const MAX_STEPPED: usize = 16;
+
 /// Propagation rounds at most.
 pub const MAX_ROUNDS: usize = 8;
 /// Bytes of a format string read at most: longer ones are help texts.
@@ -1380,6 +1387,9 @@ struct Pass<'a> {
     /// x86-64 under the 0.2.7 outputs: the code of a callee whose text does not
     /// say whether it returns something is asked ([`Self::leaves_nothing`]).
     asks_code: bool,
+    /// x86-64 under the 0.2.7 outputs: an indexed access is told from others by the
+    /// frame address the index is added to (`super::frame_index`).
+    indexed_frames: bool,
     /// The values that reach a return, through joins at most
     /// ([`Self::is_returned`]).
     returned: OnceCell<BTreeSet<ValueId>>,
@@ -1612,6 +1622,8 @@ pub fn infer_all(
         void_exports: void_exports(callee_types, format, architecture),
         asks_code: architecture == "x86_64"
             && callee_types.is_some_and(SemanticProfile::has_outputs_027),
+        indexed_frames: architecture == "x86_64"
+            && callee_types.is_some_and(SemanticProfile::has_outputs_027),
         returned: OnceCell::new(),
         declared_names: callee_types.is_some_and(SemanticProfile::has_outputs_025_later),
         runtime_names: callee_types.is_some_and(SemanticProfile::has_outputs_027),
@@ -1748,6 +1760,8 @@ pub fn void_call_results(
         void_tails: false,
         void_exports: void_exports(callee_types, format, architecture),
         asks_code: architecture == "x86_64"
+            && callee_types.is_some_and(SemanticProfile::has_outputs_027),
+        indexed_frames: architecture == "x86_64"
             && callee_types.is_some_and(SemanticProfile::has_outputs_027),
         returned: OnceCell::new(),
         declared_names: callee_types.is_some_and(SemanticProfile::has_outputs_025_later),
@@ -3973,6 +3987,74 @@ impl<'a> Pass<'a> {
         found
     }
 
+    /// The bytes that the accesses at the sums of the frame address `id` and an index
+    /// can reach, from `id` on: `None` for no such sum, and `Some(None)` where nothing
+    /// shows the most the index can be.
+    fn indexed_reach(&self, id: ValueId) -> Option<Option<u64>> {
+        let mut reach = None;
+        for &sum in self.users().of(id) {
+            let Op::Bin(crate::ir::BinaryOp::Add, a, b) = self.value(sum).op else {
+                continue;
+            };
+            if self.stack_offset(sum).is_some() {
+                continue;
+            }
+            let index = if a == id { b } else { a };
+            let most = super::frame_index::largest(self.function, index)
+                .and_then(|most| u64::try_from(most).ok());
+            let widest = self.users().of(sum).iter().try_fold(0, |widest, &user| {
+                let bits = match self.value(user).op {
+                    Op::Load { addr, .. } if addr == sum => self.value(user).bits,
+                    Op::Store { addr, v, .. } if addr == sum && v != sum => self.value(v).bits,
+                    _ => return None,
+                };
+                Some(u64::from(bits.div_ceil(8)).max(widest))
+            });
+            let end = match (most, widest) {
+                (Some(most), Some(widest)) => most.checked_add(widest),
+                _ => None,
+            };
+            reach = Some(match reach {
+                None => end,
+                Some(known) => end.and_then(|end| Some(end.max(known?))),
+            });
+        }
+        reach
+    }
+
+    /// Whether a variable that holds the frame address `id` goes to lower and to higher
+    /// addresses from it: a pointer that a loop steps.
+    fn pointer_steps(&self, id: ValueId) -> (bool, bool) {
+        let (mut down, mut up) = (false, false);
+        let mut seen: Vec<ValueId> = Vec::new();
+        let mut from = vec![id];
+        while let Some(id) = from.pop() {
+            for &user in self.users().of(id) {
+                if matches!(self.value(user).op, Op::Phi { .. }) {
+                    if seen.len() == MAX_STEPPED {
+                        return (true, true);
+                    }
+                    if !seen.contains(&user) {
+                        seen.push(user);
+                        from.push(user);
+                    }
+                } else if seen.contains(&id) && self.value(user).bits == 64 {
+                    match super::frame_index::stepped(self.function, user) {
+                        Some((_, step)) => {
+                            down |= step < 0;
+                            up |= step > 0;
+                        }
+                        None if matches!(self.value(user).op, Op::Bin(..)) => {
+                            (down, up) = (true, true);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        (down, up)
+    }
+
     /// Frame arrays that a buffer argument with a constant size names
     /// (`readable_text::BUFFER_CALLS`), when every frame address inside one
     /// is read only as an access that fits inside it or as an argument.
@@ -4083,6 +4165,29 @@ impl<'a> Pass<'a> {
             let Some(index) = kept.iter().position(|buffer| {
                 offset >= buffer.offset && offset < buffer.offset + buffer.size as i64
             }) else {
+                if self.indexed_frames {
+                    // `a[i - 1]` is `i` elements from the one below the array.
+                    let reach = self.indexed_reach(id);
+                    let (down, up) = self.pointer_steps(id);
+                    for (index, buffer) in kept.iter().enumerate() {
+                        let last = buffer.offset + buffer.size as i64;
+                        let near =
+                            offset >= buffer.offset - NEAR_BUFFER && offset < last + NEAR_BUFFER;
+                        let indexed = reach.is_some_and(|reach| {
+                            reach.is_none_or(|reach| {
+                                offset < last
+                                    && i128::from(offset) + i128::from(reach)
+                                        > i128::from(buffer.offset)
+                            })
+                        });
+                        // `while (p-- != a)` starts at the other end of the array, of
+                        // which the call may have named the first bytes only.
+                        let stepped = if offset < last { up && near } else { down };
+                        if near && indexed || stepped {
+                            valid[index] = false;
+                        }
+                    }
+                }
                 continue;
             };
             if !matches!(value.op, Op::Bin(..)) {
@@ -4091,8 +4196,14 @@ impl<'a> Pass<'a> {
             }
             let start = kept[index].offset;
             kept[index].values.push((id, offset - start));
+            // An indexed access inside it, whatever the index is.
+            let in_reach = self.indexed_frames
+                && self.indexed_reach(id).flatten().is_some_and(|reach| {
+                    i128::from(offset - start) + i128::from(reach) <= i128::from(kept[index].size)
+                });
             for &user in self.users().of(id) {
                 let read_as_address = match &self.value(user).op {
+                    _ if self.stack_offset(user).is_some() => false,
                     Op::Load { addr, .. } => *addr == id,
                     Op::Store { addr, v, .. } => *addr == id && *v != id,
                     Op::Call(site) => {
@@ -4102,6 +4213,7 @@ impl<'a> Pass<'a> {
                         self.function.intrinsics.get(*name as usize),
                         Some(super::hir::IntrinsicDef::Effect { .. })
                     ),
+                    Op::Bin(crate::ir::BinaryOp::Add, ..) => in_reach,
                     _ => false,
                 };
                 if !read_as_address {

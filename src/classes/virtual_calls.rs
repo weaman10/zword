@@ -1035,7 +1035,10 @@ mod tests {
     fn a_frame_slot_is_not_followed_past_a_store_at_an_indexed_frame_address() {
         let mut graph = crate::analysis::test_x64_graph(INDEXED_STORE, 0x1000, 0x1000);
         graph.format = "elf".to_owned();
-        let context = pipeline::Context::current();
+        // From 0.2.7 on the store shows the slot's own address, which the rule before
+        // bit 90 follows as well.
+        let context =
+            pipeline::Context::for_profile(crate::decompile::profile::before_outputs_027());
         let output = pipeline::run_owned_with(graph, &context, &calls::NoCallees);
         assert!(output.profile.has_frame_index_aliases());
         let convention =

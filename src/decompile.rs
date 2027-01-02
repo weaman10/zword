@@ -118,6 +118,7 @@ mod forwarded_floats_tests;
 mod forwarded_pointers_tests;
 #[cfg(test)]
 mod frame_cursor_tests;
+mod frame_index;
 #[cfg(test)]
 mod frame_local_tests;
 #[cfg(test)]

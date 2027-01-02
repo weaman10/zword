@@ -2769,6 +2769,13 @@ fn native_forked(
                 let rounds = stats.rounds;
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
                 let pending = (folded > 0 || canary) && stats.rounds == rounds;
+                let pending = pending
+                    | (profile.has_outputs_027()
+                        && stats.limit.is_none()
+                        && side
+                            .as_ref()
+                            .is_some_and(|side| side.architecture == "x86_64")
+                        && super::frame_index::run(&mut function));
                 if profile.has_outputs_025_later()
                     && stats.limit.is_none()
                     && !super::entry_registers::keeps_result(

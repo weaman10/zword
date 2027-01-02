@@ -421,8 +421,7 @@ fn a_load_at_a_frame_address_plus_an_index_is_read_before_a_store_below_that_add
     assert_eq!(
         statements("buf[i] then buf[0]", code, profile::current()),
         [
-            "*(uint64_t*)(rsp - 8) = rbp;",
-            "uint64_t v1 = *(uint8_t*)(rsp - 8 + (uint64_t)(int32_t)rdi - 0x20);",
+            "uint64_t v1 = *(uint8_t*)(rsp - 0x28 + (uint64_t)(int32_t)rdi);",
             "*(uint8_t*)(rsp - 0x28) = 0x41;",
             "return v1;",
         ]
@@ -458,9 +457,8 @@ fn a_frame_load_is_read_before_a_store_at_a_frame_address_plus_an_index() {
     assert_eq!(
         statements("buf[0] then buf[i]", code, profile::current()),
         [
-            "*(uint64_t*)(rsp - 8) = rbp;",
             "uint64_t v1 = *(uint8_t*)(rsp - 0x28);",
-            "*(uint8_t*)(rsp - 8 + (uint64_t)(int32_t)rdi - 0x20) = 0x41;",
+            "*(uint8_t*)(rsp - 0x28 + (uint64_t)(int32_t)rdi) = 0x41;",
             "return v1;",
         ]
     );
@@ -488,7 +486,7 @@ fn an_index_from_the_entry_stack_pointer_reaches_the_red_zone() {
     assert_eq!(
         statements("red zone", code, profile::current()),
         [
-            "uint64_t v1 = *(uint8_t*)(rsp + (uint64_t)(int32_t)rdi - 0x20);",
+            "uint64_t v1 = *(uint8_t*)(rsp - 0x20 + (uint64_t)(int32_t)rdi);",
             "*(uint8_t*)(rsp - 0x20) = 0x41;",
             "return v1;",
         ]
@@ -527,7 +525,7 @@ fn a_pointer_into_a_frame_object_indexed_downward_reaches_the_slots_below_it() {
     assert_eq!(
         new,
         [
-            "uint64_t v1 = *(uint8_t*)(rsp - 0x20 + (uint64_t)(int32_t)rdi - 2);",
+            "uint64_t v1 = *(uint8_t*)(rsp - 0x22 + (uint64_t)(int32_t)rdi);",
             "*(uint8_t*)(rsp - 0x22) = 0x41;",
             "return v1;",
         ]
